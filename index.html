@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SQLクエリ複雑度アナライザー</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  textarea { font-family: 'Courier New', monospace; }
+  .hint-warn { border-left: 3px solid #eab308; }
+  .hint-error { border-left: 3px solid #ef4444; }
+  .hint-ok { border-left: 3px solid #22c55e; }
+</style>
+</head>
+<body class="bg-gray-950 text-gray-100 min-h-screen">
+<div class="max-w-3xl mx-auto px-4 py-8">
+  <h1 class="text-2xl font-bold text-center mb-1 text-violet-400">SQLクエリ複雑度アナライザー</h1>
+  <p class="text-center text-gray-400 text-sm mb-6">クエリを貼り付けて最適化ヒントを確認</p>
+
+  <!-- Presets -->
+  <div class="flex flex-wrap gap-2 mb-3">
+    <span class="text-xs text-gray-500 self-center">サンプル:</span>
+    <button onclick="loadPreset(0)" class="text-xs bg-gray-800 hover:bg-gray-700 rounded px-2 py-1 transition-colors focus:outline-none focus:ring-1 focus:ring-violet-500">N+1問題</button>
+    <button onclick="loadPreset(1)" class="text-xs bg-gray-800 hover:bg-gray-700 rounded px-2 py-1 transition-colors focus:outline-none focus:ring-1 focus:ring-violet-500">複雑JOIN</button>
+    <button onclick="loadPreset(2)" class="text-xs bg-gray-800 hover:bg-gray-700 rounded px-2 py-1 transition-colors focus:outline-none focus:ring-1 focus:ring-violet-500">シンプルSELECT</button>
+    <button onclick="loadPreset(3)" class="text-xs bg-gray-800 hover:bg-gray-700 rounded px-2 py-1 transition-colors focus:outline-none focus:ring-1 focus:ring-violet-500">カーテシアン積</button>
+  </div>
+
+  <!-- Input -->
+  <div class="bg-gray-900 rounded-xl p-4 mb-5 border border-gray-800">
+    <textarea id="sqlInput" rows="8" class="w-full bg-gray-800 rounded-lg p-3 text-sm text-green-300 resize-y focus:outline-none focus:ring-2 focus:ring-violet-500" placeholder="SQLクエリをここに貼り付けてください..." aria-label="SQLクエリ入力"></textarea>
+    <div class="flex gap-3 mt-3">
+      <button onclick="analyze()" class="flex-1 bg-violet-600 hover:bg-violet-500 rounded-lg py-2 font-semibold transition-colors focus:outline-none focus:ring-2 focus:ring-violet-400">分析する</button>
+      <button onclick="formatSQL()" class="px-4 bg-gray-700 hover:bg-gray-600 rounded-lg py-2 text-sm transition-colors focus:outline-none focus:ring-2 focus:ring-gray-500">整形</button>
+      <button onclick="clearInput()" class="px-4 bg-gray-700 hover:bg-gray-600 rounded-lg py-2 text-sm transition-colors focus:outline-none focus:ring-2 focus:ring-gray-500">クリア</button>
+    </div>
+  </div>
+
+  <!-- Score -->
+  <div id="scorePanel" class="hidden bg-gray-900 rounded-xl p-5 mb-5 border border-gray-800">
+    <div class="flex items-center justify-between mb-4">
+      <h2 class="font-semibold text-lg text-violet-300">複雑度スコア</h2>
+      <div id="scoreDisplay" class="text-4xl font-bold"></div>
+    </div>
+    <div class="w-full bg-gray-800 rounded-full h-4 mb-3" role="progressbar" aria-label="複雑度スコアバー">
+      <div id="scoreBar" class="h-4 rounded-full transition-all duration-700"></div>
+    </div>
+    <div id="scoreLabel" class="text-sm text-center"></div>
+    <!-- Metrics -->
+    <div id="metrics" class="grid grid-cols-3 gap-2 mt-4 text-sm"></div>
+  </div>
+
+  <!-- Hints -->
+  <div id="hintsPanel" class="hidden bg-gray-900 rounded-xl p-5 mb-5 border border-gray-800">
+    <h2 class="font-semibold text-lg mb-3 text-violet-300">最適化ヒント</h2>
+    <div id="hintsList" class="space-y-3"></div>
+  </div>
+
+  <!-- Formatted SQL -->
+  <div id="formattedPanel" class="hidden bg-gray-900 rounded-xl p-5 border border-gray-800">
+    <h2 class="font-semibold text-lg mb-3 text-violet-300">整形済みSQL</h2>
+    <pre id="formattedSQL" class="text-sm text-green-300 overflow-x-auto whitespace-pre-wrap bg-gray-800 rounded-lg p-3"></pre>
+  </div>
+</div>
+
+<script>
+const PRESETS = [
+  `SELECT u.name, (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) as order_count,
+       (SELECT SUM(amount) FROM orders o WHERE o.user_id = u.id) as total_amount
+FROM users u
+WHERE u.active = 1`,
+  `SELECT u.name, p.title, c.body, t.name as tag, a.url as attachment
+FROM users u
+INNER JOIN posts p ON p.user_id = u.id
+LEFT JOIN comments c ON c.post_id = p.id
+RIGHT JOIN post_tags pt ON pt.post_id = p.id
+INNER JOIN tags t ON t.id = pt.tag_id
+LEFT JOIN attachments a ON a.post_id = p.id
+WHERE u.created_at > '2024-01-01'
+  AND p.published = 1
+  AND (c.approved = 1 OR c.id IS NULL)
+GROUP BY u.id, p.id, c.id, t.id
+ORDER BY p.created_at DESC`,
+  `SELECT id, name, email FROM users WHERE id = 42`,
+  `SELECT * FROM orders, products WHERE orders.total > 1000`,
+];
+
+function loadPreset(i) {
+  document.getElementById('sqlInput').value = PRESETS[i];
+  analyze();
+}
+
+function clearInput() {
+  document.getElementById('sqlInput').value = '';
+  document.getElementById('scorePanel').classList.add('hidden');
+  document.getElementById('hintsPanel').classList.add('hidden');
+  document.getElementById('formattedPanel').classList.add('hidden');
+}
+
+function parseSQL(sql) {
+  const up = sql.toUpperCase();
+  const joinMatches = (up.match(/\b(INNER JOIN|LEFT JOIN|RIGHT JOIN|FULL JOIN|CROSS JOIN|JOIN)\b/g) || []);
+  const joins = joinMatches.length;
+  const subqueries = (sql.match(/\(\s*SELECT\b/gi) || []).length;
+  const subqueriesInSelect = (sql.match(/SELECT[^)]*\(\s*SELECT/gi) || []).length;
+  const whereConditions = (sql.match(/\bAND\b|\bOR\b/gi) || []).length + (up.includes('WHERE') ? 1 : 0);
+  const hasGroupBy = /\bGROUP BY\b/i.test(sql);
+  const hasOrderBy = /\bORDER BY\b/i.test(sql);
+  const hasHaving = /\bHAVING\b/i.test(sql);
+  const hasSelectStar = /SELECT\s+\*/i.test(sql);
+  const hasNoWhere = !/\bWHERE\b/i.test(sql);
+  const hasLimit = /\bLIMIT\b/i.test(sql);
+  const hasCartesian = /FROM\s+\w+\s*,\s*\w+/i.test(sql) && !/\bJOIN\b/i.test(sql);
+  const tables = (sql.match(/\bFROM\s+(\w+)/gi) || []).map(m => m.replace(/FROM\s+/i,'').trim());
+  const joinedTables = (sql.match(/JOIN\s+(\w+)/gi) || []).map(m => m.replace(/JOIN\s+/i,'').trim());
+  const noWhereOnJoin = joins > 0 && hasNoWhere;
+  const distinctCount = (sql.match(/\bDISTINCT\b/gi) || []).length;
+  const wildcards = (sql.match(/%\w+%/g) || []).length;
+  return { joins, subqueries, subqueriesInSelect, whereConditions, hasGroupBy, hasOrderBy, hasHaving,
+    hasSelectStar, hasNoWhere, hasLimit, hasCartesian, tables, joinedTables, noWhereOnJoin, distinctCount, wildcards };
+}
+
+function calcScore(p) {
+  let s = 0;
+  s += p.joins * 15;
+  s += p.subqueries * 20;
+  s += p.subqueriesInSelect * 15;
+  s += p.whereConditions * 3;
+  s += p.hasGroupBy ? 10 : 0;
+  s += p.hasHaving ? 10 : 0;
+  s += p.hasSelectStar ? 10 : 0;
+  s += p.hasNoWhere ? 15 : 0;
+  s += p.hasCartesian ? 40 : 0;
+  s += p.wildcards * 5;
+  s += p.distinctCount * 5;
+  return Math.min(s, 100);
+}
+
+function buildHints(p) {
+  const hints = [];
+  if (p.hasCartesian) hints.push({ level:'error', icon:'🚨', title:'カーテシアン積（直積）リスク', detail:'FROM句に複数テーブルをカンマ区切りで指定し、WHERE/JOINで結合条件がない場合、全行の組み合わせが返ります。JOIN句を使って明示的に結合してください。', code:'-- NG: FROM orders, products\n-- OK: FROM orders INNER JOIN products ON orders.product_id = products.id' });
+  if (p.subqueriesInSelect > 0) hints.push({ level:'error', icon:'⚠️', title:'N+1問題の疑い（SELECT内サブクエリ）', detail:`SELECT句内にサブクエリが${p.subqueriesInSelect}件あります。行ごとにクエリが発行されるN+1問題が発生する可能性があります。JOINまたはウィンドウ関数（SUM() OVER）への書き換えを検討してください。`, code:'-- NG: SELECT (SELECT COUNT(*) FROM ...)\n-- OK: SELECT COUNT(o.id) ... LEFT JOIN orders o ON ...' });
+  if (p.hasSelectStar) hints.push({ level:'warn', icon:'⭐', title:'SELECT * の使用', detail:'全カラムを取得すると不要なデータ転送が増え、インデックスが効きにくくなります。必要なカラムだけを明示的に指定してください。', code:'-- NG: SELECT *\n-- OK: SELECT id, name, email' });
+  if (p.noWhereOnJoin) hints.push({ level:'warn', icon:'🔍', title:'WHERE句なし（JOIN含む）', detail:'JOINを使っているのにWHERE句がないと、全行を結合した巨大な結果セットになります。絞り込み条件を追加してください。', code:'-- 追加例: WHERE u.active = 1 AND p.created_at > NOW() - INTERVAL 30 DAY' });
+  if (p.hasNoWhere && !p.noWhereOnJoin) hints.push({ level:'warn', icon:'🔍', title:'WHERE句がありません', detail:'WHERE句がないと全行スキャン（フルテーブルスキャン）になります。インデックスを活用するためのフィルター条件を追加してください。' });
+  if (!p.hasLimit && !p.hasGroupBy) hints.push({ level:'warn', icon:'📏', title:'LIMIT句がありません', detail:'大量データが返る可能性があります。開発・確認時はLIMITを付けて安全に実行してください。', code:'-- 追加例: LIMIT 100' });
+  if (p.joins >= 4) hints.push({ level:'warn', icon:'🔗', title:`JOINが${p.joins}件（パフォーマンス注意）`, detail:'JOINが多いほどクエリの実行コストが増加します。必要なJOINのみに絞り、各結合カラムにインデックスが設定されているか確認してください。', code:'-- 確認: EXPLAIN SELECT ...' });
+  if (p.subqueries >= 2) hints.push({ level:'warn', icon:'🪆', title:`ネストされたサブクエリ ${p.subqueries}件`, detail:'深いネストはオプティマイザーが最適化しにくい場合があります。CTEを使って読みやすく、最適化しやすい形にリファクタリングを検討してください。', code:'WITH user_stats AS (\n  SELECT user_id, COUNT(*) as cnt FROM orders GROUP BY user_id\n)\nSELECT u.name, us.cnt FROM users u LEFT JOIN user_stats us ON us.user_id = u.id' });
+  if (p.wildcards > 0) hints.push({ level:'warn', icon:'🔤', title:'LIKE %...% パターン（インデックス非効果）', detail:'先頭がワイルドカード（%）のLIKEはインデックスが使えません。全文検索が必要な場合はFULLTEXT INDEXや全文検索エンジンの使用を検討してください。' });
+  if (hints.length === 0) hints.push({ level:'ok', icon:'✅', title:'問題は検出されませんでした', detail:'このクエリは一般的な最適化問題がありません。本番環境ではEXPLAINで実行計画を確認することを推奨します。' });
+  return hints;
+}
+
+function analyze() {
+  const sql = document.getElementById('sqlInput').value.trim();
+  if (!sql) { alert('SQLクエリを入力してください'); return; }
+  const p = parseSQL(sql);
+  const score = calcScore(p);
+  const hints = buildHints(p);
+
+  // Score
+  const scoreDisplay = document.getElementById('scoreDisplay');
+  const scoreBar = document.getElementById('scoreBar');
+  const scoreLabel = document.getElementById('scoreLabel');
+  scoreDisplay.textContent = score;
+  const colors = score >= 70 ? ['text-red-400','bg-red-600','🔴 高複雑度 — 最適化を強く推奨'] :
+                 score >= 40 ? ['text-yellow-400','bg-yellow-600','🟡 中複雑度 — 改善の余地あり'] :
+                               ['text-green-400','bg-green-600','🟢 低複雑度 — 良好なクエリ'];
+  scoreDisplay.className = `text-4xl font-bold ${colors[0]}`;
+  scoreBar.className = `h-4 rounded-full transition-all duration-700 ${colors[1]}`;
+  scoreBar.style.width = score + '%';
+  scoreBar.setAttribute('aria-valuenow', score);
+  scoreLabel.innerHTML = `<span class="${colors[0]}">${colors[2]}</span>`;
+
+  // Metrics
+  const metrics = [
+    ['JOIN数', p.joins],
+    ['サブクエリ数', p.subqueries],
+    ['WHERE条件数', p.whereConditions],
+    ['GROUP BY', p.hasGroupBy ? 'あり' : 'なし'],
+    ['ORDER BY', p.hasOrderBy ? 'あり' : 'なし'],
+    ['LIMIT', p.hasLimit ? 'あり' : 'なし'],
+  ];
+  document.getElementById('metrics').innerHTML = metrics.map(([k,v]) =>
+    `<div class="bg-gray-800 rounded p-2 text-center"><div class="text-xs text-gray-400">${k}</div><div class="font-semibold">${v}</div></div>`
+  ).join('');
+
+  // Hints
+  const hintsList = document.getElementById('hintsList');
+  hintsList.innerHTML = hints.map(h => {
+    const cls = h.level === 'error' ? 'hint-error bg-red-950/30' : h.level === 'warn' ? 'hint-warn bg-yellow-950/30' : 'hint-ok bg-green-950/30';
+    const codeBlock = h.code ? `<pre class="mt-2 text-xs bg-gray-900 rounded p-2 overflow-x-auto text-green-300 whitespace-pre-wrap">${h.code}</pre>` : '';
+    return `<div class="rounded-r-lg pl-3 pr-3 py-2 ${cls}">
+      <div class="font-medium text-sm">${h.icon} ${h.title}</div>
+      <div class="text-xs text-gray-300 mt-1">${h.detail}</div>${codeBlock}
+    </div>`;
+  }).join('');
+
+  document.getElementById('scorePanel').classList.remove('hidden');
+  document.getElementById('hintsPanel').classList.remove('hidden');
+  formatSQL();
+}
+
+function formatSQL() {
+  const sql = document.getElementById('sqlInput').value.trim();
+  if (!sql) return;
+  const keywords = ['SELECT','FROM','WHERE','JOIN','INNER JOIN','LEFT JOIN','RIGHT JOIN','FULL JOIN','ON','AND','OR','GROUP BY','ORDER BY','HAVING','LIMIT','OFFSET','INSERT INTO','UPDATE','DELETE FROM','SET','VALUES','UNION','EXCEPT','INTERSECT','WITH','AS'];
+  let formatted = sql;
+  // Uppercase keywords
+  keywords.forEach(kw => {
+    formatted = formatted.replace(new RegExp(`\\b${kw}\\b`, 'gi'), kw);
+  });
+  // Newlines before major clauses
+  ['FROM','WHERE','GROUP BY','ORDER BY','HAVING','LIMIT','UNION','EXCEPT','INTERSECT'].forEach(kw => {
+    formatted = formatted.replace(new RegExp(`\\s+${kw}\\b`, 'g'), `\n${kw}`);
+  });
+  ['INNER JOIN','LEFT JOIN','RIGHT JOIN','FULL JOIN','JOIN'].forEach(kw => {
+    formatted = formatted.replace(new RegExp(`\\s+${kw}\\b`, 'g'), `\n  ${kw}`);
+  });
+  formatted = formatted.replace(/\s+ON\b/g, '\n    ON');
+  formatted = formatted.replace(/\s+AND\b/g, '\n  AND');
+  formatted = formatted.replace(/\s+OR\b/g, '\n  OR');
+  document.getElementById('formattedSQL').textContent = formatted.trim();
+  document.getElementById('formattedPanel').classList.remove('hidden');
+}
+</script>
+</body>
+</html>
